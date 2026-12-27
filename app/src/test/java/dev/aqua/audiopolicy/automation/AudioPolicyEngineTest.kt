@@ -5,6 +5,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.Intent
+import android.provider.Settings
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.merge
 import android.os.Looper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -69,6 +72,8 @@ class AudioPolicyEngineTest {
     private class Remote : IAudioPolicyService.Stub() {
         var reads = 0
         var foregroundReads = 0
+        var foregroundFailures = 0
+        var onForegroundRead: (() -> Unit)? = null
         var current = 11
         var top = "camera.a"
         var onRead: (() -> Unit)? = null
@@ -78,20 +83,23 @@ class AudioPolicyEngineTest {
         val writes = mutableListOf<Int>()
         override fun getForceUse(): Int { reads++; onRead?.invoke(); return current }
         override fun setForceUse(config: Int): Int { writes += config; if (setResult == 0 && !readBackWrong) current = config; onWrite?.invoke(); return setResult }
-        override fun getForegroundPackage(): String { foregroundReads++; return top }
+        override fun getForegroundPackage(): String { foregroundReads++; onForegroundRead?.invoke(); if (foregroundFailures-- > 0) throw IllegalStateException("task read failed"); return top }
         override fun destroy() = Unit
     }
-    private class Fixture(scope: TestScope, diagnostics: DiagnosticRecorder = DiagnosticRecorder(object : DiagnosticStorage {
+    private class Fixture(scope: TestScope, duplicateSettings: MutableSharedFlow<AutomationSettings>? = null, diagnostics: DiagnosticRecorder = DiagnosticRecorder(object : DiagnosticStorage {
         var saved = DiagnosticState()
         override suspend fun read() = saved
         override suspend fun write(state: DiagnosticState) { saved = state }
-    })) {
+    }), restoredRecord: RestoreRecord = RestoreRecord(), initialCurrent: Int = 11) {
         val context = RuntimeEnvironment.getApplication() as Context
         val access = Access()
         val manager = ShizukuManager(context, access, StandardTestDispatcher(scope.testScheduler))
-        val store = Store()
-        val remote = Remote()
-        val engine = AudioPolicyEngine(context, store, manager, scope.backgroundScope, diagnostics) { scope.testScheduler.currentTime }
+        val store = Store().apply { record = restoredRecord }
+        val remote = Remote().apply { current = initialCurrent }
+        private val repository = if (duplicateSettings == null) store else object : PolicySettingsStore by store {
+            override val automation = merge(store.automation, duplicateSettings)
+        }
+        val engine = AudioPolicyEngine(context, repository, manager, scope.backgroundScope, diagnostics) { scope.testScheduler.currentTime }
         init {
             shadowOf(context.getSystemService(PowerManager::class.java)).setIsInteractive(true)
             shadowOf(context.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
@@ -528,7 +536,7 @@ class AudioPolicyEngineTest {
             override suspend fun read() = DiagnosticState(enabled = true)
             override suspend fun write(state: DiagnosticState) { throw java.io.IOException() }
         })
-        val f = Fixture(this, recorder); start(f)
+        val f = Fixture(this, diagnostics = recorder); start(f)
         f.remote.setResult = -1; f.engine.restore("NOTIFICATION"); runCurrent()
         assertTrue(f.store.record.restoreRequested)
         assertNotNull(f.engine.state.value.recoveryIssue)
@@ -581,7 +589,7 @@ class AudioPolicyEngineTest {
             override suspend fun read(): DiagnosticState { release.await(); return DiagnosticState() }
             override suspend fun write(state: DiagnosticState) = Unit
         })
-        val f = Fixture(this, recorder); runCurrent()
+        val f = Fixture(this, diagnostics = recorder); runCurrent()
         val copy = async { f.engine.diagnosticInfo() }; runCurrent()
         val manual = f.engine.setManual(true); runCurrent()
         val completedBeforeRelease = manual.isCompleted
@@ -717,7 +725,7 @@ class AudioPolicyEngineTest {
             override suspend fun read(): DiagnosticState { release.await(); return DiagnosticState() }
             override suspend fun write(state: DiagnosticState) = Unit
         })
-        val f = Fixture(this, recorder); start(f)
+        val f = Fixture(this, diagnostics = recorder); start(f)
         val copy = async { f.engine.diagnosticInfo() }; runCurrent()
         val restore = f.engine.restore(); runCurrent()
         val completedBeforeRelease = restore.isCompleted
@@ -863,6 +871,205 @@ class AudioPolicyEngineTest {
         assertEquals(listOf(0), f.remote.writes)
         assertEquals(11, f.store.record.originalForceUse)
         assertTrue(f.engine.state.value.automaticActive)
+        f.manager.close()
+    }
+
+    @Test fun transientForegroundFailureRetriesAndRestoresAfterLeavingTarget() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.foregroundFailures = 1
+        advanceTimeBy(250); runCurrent()
+        assertFalse(f.engine.state.value.automaticSuspended)
+        f.remote.top = "home"
+        advanceTimeBy(3000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertEquals(RestoreRecord(), f.store.record)
+        assertNull(f.engine.state.value.error)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+    @Test fun repeatedForegroundFailureBacksOffAndNotifiesWithoutLosingBackup() = runTest {
+        val f = Fixture(this); start(f)
+        val before = f.remote.foregroundReads
+        f.remote.foregroundFailures = 100
+        advanceTimeBy(250); runCurrent()
+        assertEquals(before + 1, f.remote.foregroundReads)
+        advanceTimeBy(750); runCurrent()
+        assertEquals(before + 1, f.remote.foregroundReads)
+        advanceTimeBy(250); runCurrent()
+        assertEquals(before + 2, f.remote.foregroundReads)
+        advanceTimeBy(2000); runCurrent()
+        assertEquals(before + 3, f.remote.foregroundReads)
+        advanceTimeBy(5000); runCurrent()
+        assertEquals(before + 4, f.remote.foregroundReads)
+        val notifications = shadowOf(f.context.getSystemService(android.app.NotificationManager::class.java))
+        assertNotNull(notifications.getNotification(dev.aqua.audiopolicy.notifications.RecoveryNotifier.ID))
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        assertEquals(11, f.store.record.originalForceUse)
+        advanceTimeBy(10000); runCurrent()
+        assertEquals(before + 4, f.remote.foregroundReads)
+        f.remote.foregroundFailures = 0; f.remote.top = "home"
+        f.engine.reload(); runCurrent(); advanceTimeBy(1500); runCurrent()
+        assertEquals(RestoreRecord(), f.store.record)
+        assertNull(f.engine.state.value.recoveryIssue)
+        assertNull(notifications.getNotification(dev.aqua.audiopolicy.notifications.RecoveryNotifier.ID))
+        f.manager.close()
+    }
+    @Test fun explicitStopDuringObservationBackoffCannotReapply() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.foregroundFailures = 1; advanceTimeBy(250); runCurrent()
+        f.engine.restore(); runCurrent()
+        advanceTimeBy(10000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertFalse(f.engine.state.value.automation.enabled)
+        f.manager.close()
+    }
+    @Test fun confirmedRebootWithOriginalValueClearsStaleManualRecord() = runTest {
+        val context = RuntimeEnvironment.getApplication() as Context
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 10)
+        val f = Fixture(this); runCurrent()
+        f.engine.setManual(true); runCurrent()
+        assertEquals(OverrideOwner.MANUAL, f.store.record.owner)
+        val saved = f.store.record
+        assertEquals(10, saved.bootCount)
+        f.manager.close()
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 11)
+        val restarted = Fixture(this, restoredRecord = saved, initialCurrent = 11)
+        runCurrent()
+        assertEquals(RestoreRecord(), restarted.store.record)
+        start(restarted)
+        assertTrue(restarted.engine.state.value.automaticActive)
+        assertEquals(listOf(0), restarted.remote.writes)
+        assertEquals(11, restarted.store.record.originalForceUse)
+        restarted.manager.close()
+    }
+    @Test fun externallyRestoredAutomaticValueIsReappliedWithOriginalBackup() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.current = 11
+        advanceTimeBy(2250); runCurrent()
+        assertTrue(f.engine.state.value.automaticActive)
+        assertFalse(f.engine.state.value.automaticSuspended)
+        assertEquals(listOf(0, 0), f.remote.writes)
+        assertEquals(11, f.store.record.originalForceUse)
+        f.remote.top = "home"; advanceTimeBy(1500); runCurrent()
+        assertEquals(listOf(0, 0, 11), f.remote.writes)
+        f.manager.close()
+    }
+    @Test fun duplicateAutomationNotificationsDoNotCauseExtraPolicyReads() = runTest {
+        val duplicates = MutableSharedFlow<AutomationSettings>(extraBufferCapacity = 16)
+        val f = Fixture(this, duplicateSettings = duplicates); runCurrent()
+        f.store.automation.value = f.store.automation.value.copy(enabled = false); runCurrent()
+        f.engine.setManual(true); runCurrent()
+        val reads = f.remote.reads
+        repeat(3) { duplicates.tryEmit(f.store.automation.value); runCurrent() }
+        assertEquals(reads, f.remote.reads)
+        assertTrue(f.engine.state.value.manualEnabled)
+        f.manager.close()
+    }
+
+    @Test fun externalRecoveryLimitNotifiesAndReconnectDoesNotResetBudget() = runTest {
+        val f = Fixture(this); start(f)
+        repeat(3) {
+            f.remote.current = 11; advanceTimeBy(2250); runCurrent()
+            assertTrue(f.engine.state.value.automaticActive)
+        }
+        f.remote.current = 11; advanceTimeBy(2250); runCurrent()
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertEquals(RecoveryKind.MONITORING_PAUSED, f.engine.state.value.recoveryIssue?.kind)
+        assertEquals(listOf(0, 0, 0, 0), f.remote.writes)
+        assertEquals(11, f.store.record.originalForceUse)
+        f.disconnect(); runCurrent(); f.connect(); runCurrent()
+        advanceTimeBy(2250); runCurrent()
+        assertEquals(listOf(0, 0, 0, 0), f.remote.writes)
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        advanceTimeBy(60000); runCurrent()
+        assertEquals(listOf(0, 0, 0, 0), f.remote.writes) // Pause requires an explicit retry.
+        f.engine.reload(); runCurrent()
+        assertTrue(f.engine.state.value.automaticActive)
+        assertNull(f.engine.state.value.recoveryIssue)
+        assertEquals(listOf(0, 0, 0, 0, 0), f.remote.writes)
+        f.manager.close()
+    }
+    @Test fun reapplyReadbackMismatchKeepsPendingAndNeverLoops() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.current = 11; f.remote.readBackWrong = true
+        advanceTimeBy(2250); runCurrent()
+        assertTrue(f.store.record.changePending)
+        assertEquals(11, f.store.record.originalForceUse)
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        advanceTimeBy(10000); runCurrent()
+        assertEquals(listOf(0, 0), f.remote.writes)
+        f.manager.close()
+    }
+    @Test fun observationRetryReturnToTargetAvoidsRestoreAndSuccessResetsBackoff() = runTest {
+        val f = Fixture(this); start(f)
+        repeat(3) {
+            f.remote.foregroundFailures = 1; advanceTimeBy(250); runCurrent()
+            f.remote.top = "home"; advanceTimeBy(1000); runCurrent()
+            f.remote.top = "camera.b"; advanceTimeBy(250); runCurrent()
+            assertFalse(f.engine.state.value.automaticSuspended)
+            assertNull(f.engine.state.value.error)
+        }
+        assertEquals(listOf(0), f.remote.writes)
+        assertEquals(11, f.store.record.originalForceUse)
+        f.manager.close()
+    }
+    @Test fun pendingOrLegacyManualRecordIsNotDiscardedOnProcessRecreation() = runTest {
+        val context = RuntimeEnvironment.getApplication() as Context
+        Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 11)
+        for (record in listOf(RestoreRecord(11, true), RestoreRecord(11, true, true, bootCount = 10),
+            RestoreRecord(11, true, bootCount = 11))) {
+            val f = Fixture(this, restoredRecord = record, initialCurrent = 11); runCurrent()
+            assertEquals(record, f.store.record)
+            assertFalse(f.engine.state.value.manualEnabled)
+            assertTrue(f.remote.writes.isEmpty())
+            f.manager.close()
+        }
+    }
+
+    @Test fun manualQueuedDuringFailedObservationRetainsVerifiedState() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.foregroundFailures = 1
+        f.remote.onForegroundRead = {
+            f.remote.onForegroundRead = null
+            f.engine.setManual(true)
+        }
+        advanceTimeBy(250); runCurrent()
+        assertTrue(f.engine.state.value.manualEnabled)
+        assertFalse(f.engine.state.value.automaticSuspended)
+        assertNull(f.engine.state.value.error)
+        assertEquals(OverrideOwner.MANUAL, f.store.record.owner)
+        assertEquals(listOf(0), f.remote.writes)
+        f.manager.close()
+    }
+    @Test fun monitoringFailureWithoutNotificationPermissionKeepsUiAndBackup() = runTest {
+        val f = Fixture(this)
+        val notifications = shadowOf(f.context.getSystemService(android.app.NotificationManager::class.java))
+        notifications.setNotificationsEnabled(false)
+        start(f); f.remote.foregroundFailures = 100
+        advanceTimeBy(8500); runCurrent()
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertFalse(f.engine.state.value.notificationsEnabled)
+        assertEquals(RecoveryKind.MONITORING_PAUSED, f.engine.state.value.recoveryIssue?.kind)
+        assertEquals(11, f.store.record.originalForceUse)
+        assertNull(notifications.getNotification(dev.aqua.audiopolicy.notifications.RecoveryNotifier.ID))
+        f.engine.restore(); runCurrent()
+        assertEquals(RestoreRecord(), f.store.record)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+
+    @Test fun disablingAutomaticAfterMonitorFailureClearsNotificationOnlyAfterRestore() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.foregroundFailures = 100; advanceTimeBy(8500); runCurrent()
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        f.engine.setAutomation(false); runCurrent()
+        assertEquals(RestoreRecord(), f.store.record)
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertNull(f.engine.state.value.recoveryIssue)
+        val notifications = shadowOf(f.context.getSystemService(android.app.NotificationManager::class.java))
+        assertNull(notifications.getNotification(dev.aqua.audiopolicy.notifications.RecoveryNotifier.ID))
         f.manager.close()
     }
 

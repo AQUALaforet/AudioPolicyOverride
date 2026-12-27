@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.content.BroadcastReceiver
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
+import android.provider.Settings
 import android.os.PowerManager
 import android.app.NotificationManager
 import android.os.SystemClock
@@ -76,9 +77,12 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     private val elapsed: () -> Long = SystemClock::elapsedRealtime) {
     constructor(app: Context) : this(app, SettingsRepository(app), ShizukuManager(app),
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+    private val processBootCount = runCatching {
+        Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1).takeIf { it >= 0 }
+    }.getOrNull()
     private var operationSource = "RECOVERY"
-    private val controller = OverrideController(manager, repository) { event -> recordDiagnostic(event.copy(source = operationSource)) }
-    private val automaticPolicy = AutomaticPolicy(controller)
+    private val controller = OverrideController(manager, repository, bootCount = { processBootCount }) { event -> recordDiagnostic(event.copy(source = operationSource)) }
+    private val automaticPolicy = AutomaticPolicy(controller, elapsed)
     private val catalog = AppCatalog(app)
     private val mutex = Mutex()
     private val gate = ForegroundGate()
@@ -95,6 +99,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { monitorWake.trySend(Unit) }
     }
+    private var observationFailures = 0
+    private var observationRetryAt = 0L
+    private var monitoringIssue: RecoveryIssue? = null
+    private class ForegroundObservationException(cause: Exception) : Exception("前面アプリを取得できませんでした。", cause)
     private var restoreFailure: String? = null
     private val notifier = RecoveryNotifier(app)
     private var uiVisible = false
@@ -115,7 +123,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
         }
         scope.launch {
             try {
-                repository.automation.collect { settings ->
+                repository.automation.distinctUntilChanged().collect { settings ->
                     mutableState.update { it.copy(automation = settings.copy(enabled = settings.enabled && !automaticStopped), settingsReady = true) }
                     if (settings.enabled && !automaticStopped && uiVisible) {
                         try { ensureService() } catch (e: Exception) { report(e, true) }
@@ -143,12 +151,13 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                 if (!connection.connected || newSession) validatedSession = -1L
                 mutableState.update { it.copy(connection = connection,
                     snapshot = if (connection.connected && !newSession) it.snapshot else null,
-                    recoveryIssue = recoveryIssue(it.recoveryRecord, connection.connected, restoreFailure)) }
+                    recoveryIssue = currentRecoveryIssue(it.recoveryRecord)) }
                 if (newSession) {
                     val expectedSession = connection.session
                     operate(showBusy = false, suspendAutomatic = true, source = "RECOVERY") {
                         if (!manager.state.value.connected || manager.state.value.session != expectedSession) return@operate
                         gate.reset()
+                        resetObservationRetry()
                         mutableState.update { it.copy(automaticSuspended = false, targetMatched = false) }
                         publish(controller.read())
                         seedGateFromRecovery()
@@ -181,6 +190,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
         manager.refresh()
         operate {
             gate.reset()
+            resetObservationRetry()
             mutableState.update { it.copy(automaticSuspended = false, targetMatched = false, error = null) }
             if (manager.state.value.connected) {
                 publish(controller.read())
@@ -188,6 +198,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                 resumeExplicitRestore()
                 validatedSession = manager.state.value.session
                 if (state.value.settingsReady && !state.value.automation.enabled) publish(releaseAutomatic())
+                monitorWake.trySend(Unit)
             }
         }
     }
@@ -227,6 +238,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                 if (epoch != commandEpoch || restoreJob?.isActive == true) return@operate
                 repository.setAutomationEnabled(true)
                 if (epoch != commandEpoch || restoreJob?.isActive == true) return@operate
+                resetObservationRetry()
                 automaticStopped = false // only an explicit, validated ON clears the process stop
                 mutableState.update { it.copy(automation = it.automation.copy(enabled = true), automaticSuspended = false, automaticStoppedInProcess = false, stopPersistenceError = null) }
                 try { ensureService() }
@@ -240,6 +252,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     }
     private suspend fun disableAutomation() {
         repository.setAutomationEnabled(false)
+        resetObservationRetry()
         mutableState.update { it.copy(automation = it.automation.copy(enabled = false), targetMatched = false) }
         gate.reset()
         try {
@@ -265,7 +278,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
             val snapshot = automaticPolicy.setManual(enabled, target == true) { epoch == commandEpoch && restoreJob?.isActive != true }
             // A verified manual ON supersedes a previous implicit OFF/auto exit intent.
             // An explicit restoreRequested transaction is rejected by the controller.
-            if (enabled && snapshot.enabled) restoreFailure = null
+            if (enabled && snapshot.enabled) {
+                restoreFailure = null
+                resetObservationRetry()
+            }
             publish(snapshot)
             monitorWake.trySend(Unit)
             if (enabled) {
@@ -289,6 +305,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     }
     private fun stopInProcess() {
         automaticStopped = true
+        resetObservationRetry()
         gate.reset()
         mutableState.update { it.copy(automation = it.automation.copy(enabled = false),
             automaticStoppedInProcess = true, targetMatched = false, foregroundPackage = null) }
@@ -372,12 +389,33 @@ class AudioPolicyEngine internal constructor(private val app: Context,
         val record = try { repository.read() } catch (e: Exception) {
             if (e is CancellationException) throw e
             // A failed read cannot prove that the last known backup was cleared.
-            mutableState.update { it.copy(recoveryIssue = recoveryIssue(it.recoveryRecord, manager.state.value.connected, restoreFailure)) }
+            mutableState.update { it.copy(recoveryIssue = currentRecoveryIssue(it.recoveryRecord)) }
             throw e
         }
         if (!record.hasRecovery) restoreFailure = null
         mutableState.update { it.copy(recoveryRecord = record,
-            recoveryIssue = recoveryIssue(record, manager.state.value.connected, restoreFailure)) }
+            recoveryIssue = currentRecoveryIssue(record)) }
+    }
+
+    private fun currentRecoveryIssue(record: RestoreRecord?): RecoveryIssue? =
+        recoveryIssue(record, manager.state.value.connected, restoreFailure) ?: monitoringIssue
+
+    private fun resetObservationRetry() {
+        observationFailures = 0
+        observationRetryAt = 0L
+        monitoringIssue = null
+    }
+    private fun foregroundObservationFailed(error: ForegroundObservationException) {
+        gate.update(null, elapsed()) // A failed observation is not evidence of leaving a target.
+        val backoff = longArrayOf(1_000, 2_000, 5_000).getOrNull(observationFailures++)
+        recordDiagnostic(DiagnosticEvent("FOREGROUND_READ_FAILED", "AUTOMATIC", failure = error.cause?.javaClass?.simpleName))
+        observationRetryAt = backoff?.let { elapsed() + it } ?: 0L
+        if (backoff == null) monitoringIssue = RecoveryIssue(RecoveryKind.MONITORING_PAUSED,
+            "前面アプリの監視が停止しています", "取得に連続して失敗しました。音声状態と復元情報をアプリで確認し、再読み込みしてください。")
+        mutableState.update { it.copy(snapshot = null, foregroundPackage = null,
+            automaticSuspended = backoff == null,
+            error = if (backoff == null) "前面アプリの取得に連続して失敗し、自動切替を停止しました。" else "前面アプリを取得できません。${backoff / 1_000}秒後に再確認します。",
+            recoveryIssue = currentRecoveryIssue(it.recoveryRecord)) }
     }
 
     private fun recordDiagnostic(event: DiagnosticEvent) {
@@ -436,11 +474,12 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                 }
                 if (state.value.settingsReady && manager.state.value.connected &&
                     validatedSession == manager.state.value.session && !automaticStopped && !state.value.automaticSuspended && restoreJob?.isActive != true) {
-                    try {
-                        mutex.withLock {
+                    mutex.withLock {
+                        try {
                             currentCoroutineContext().ensureActive()
                             if (generation == monitorGeneration && !automaticStopped && !state.value.automaticSuspended && manager.state.value.connected && restoreJob?.isActive != true) {
                                 val nowLocked = elapsed()
+                                if (nowLocked < observationRetryAt) return@withLock
                                 // A secure camera can cover Keyguard without unlocking it. Only
                                 // screen-off may skip foreground observation; lock state cannot.
                                 val screenUnavailable = !power.isInteractive
@@ -473,14 +512,28 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                                 val desired = gate.update(matched, observedAt)
                                 mutableState.update { it.copy(targetMatched = desired) }
                                 if (matched != null) reconcile(desired, observedAt)
+                                if (observationFailures > 0) {
+                                    resetObservationRetry()
+                                    mutableState.update { it.copy(error = null, recoveryIssue = currentRecoveryIssue(it.recoveryRecord)) }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            // Commit a failed observation under the same lock as the
+                            // observation itself, before a newer manual command can run.
+                            if (generation == monitorGeneration && !automaticStopped && restoreJob?.isActive != true) {
+                                if (e is ForegroundObservationException) foregroundObservationFailed(e)
+                                else {
+                                    report(e, true)
+                                    monitoringIssue = RecoveryIssue(RecoveryKind.MONITORING_PAUSED, "自動切替が停止しています", "状態の確認に失敗しました。アプリで実値と復元情報を確認してください。")
+                                    mutableState.update { it.copy(recoveryIssue = currentRecoveryIssue(it.recoveryRecord)) }
+                                }
                             }
                         }
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        report(e, true)
                     }
                 }
                 val interval = when {
+                    observationRetryAt > elapsed() && !state.value.automaticSuspended -> observationRetryAt - elapsed()
                     screenIdle && screenReceiverRegistered -> 30_000L
                     screenIdle -> 1_000L
                     !power.isInteractive || state.value.automaticSuspended -> 1_000L
@@ -513,7 +566,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
             mutableState.update { it.copy(foregroundPackage = null) }
             return false
         }
-        val top = manager.getForegroundPackage()
+        val top = try { manager.getForegroundPackage() } catch (e: Exception) {
+            if (e is CancellationException || e is SecurityException) throw e
+            throw ForegroundObservationException(e)
+        }
         mutableState.update { it.copy(foregroundPackage = top.takeIf(String::isNotEmpty)) }
         return if (top.isEmpty()) null else top in state.value.automation.packages
     }
@@ -529,7 +585,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                 val latestDesired = gate.update(latest, elapsed())
                 mutableState.update { it.copy(targetMatched = latestDesired) }
                 latest == false && !latestDesired
-            }) } catch (e: Exception) { syncRecovery(if (needsRelease) e.message else null); throw e }
+            }) } catch (e: Exception) {
+                if (e !is ForegroundObservationException) syncRecovery(if (needsRelease) e.message else null)
+                throw e
+            }
         }
     }
     fun detachMonitor() {
@@ -549,10 +608,11 @@ class AudioPolicyEngine internal constructor(private val app: Context,
         }
     }
     private fun publish(snapshot: PolicySnapshot) {
+        if (!state.value.automaticSuspended && observationFailures == 0) monitoringIssue = null
         lastRead = elapsed()
         if (!snapshot.record.hasRecovery) { restoreFailure = null; restorePendingInProcess = false }
         mutableState.update { it.copy(snapshot = if (manager.state.value.connected) snapshot else null,
-            recoveryRecord = snapshot.record, recoveryIssue = recoveryIssue(snapshot.record, manager.state.value.connected, restoreFailure)) }
+            recoveryRecord = snapshot.record, recoveryIssue = currentRecoveryIssue(snapshot.record)) }
     }
     private fun operate(showBusy: Boolean = true, suspendAutomatic: Boolean = false, start: CoroutineStart = CoroutineStart.DEFAULT, source: String = "UI", block: suspend () -> Unit): Job = scope.launch(start = start) {
         mutex.withLock {

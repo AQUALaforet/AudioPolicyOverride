@@ -21,7 +21,8 @@ data class RestoreRecord(
     val overrideActive: Boolean = false,
     val changePending: Boolean = false,
     val owner: OverrideOwner = OverrideOwner.MANUAL,
-    val restoreRequested: Boolean = false
+    val restoreRequested: Boolean = false,
+    val bootCount: Int? = null
 ) {
     val hasRecovery get() = originalForceUse != null || overrideActive || changePending || restoreRequested
 }
@@ -45,7 +46,7 @@ class SettingsRepository(context: Context) : PolicySettingsStore {
     override suspend fun read(): RestoreRecord = store.data.first().let {
         RestoreRecord(it[ORIGINAL], it[ACTIVE] ?: false, it[PENDING] ?: false,
             if (it[OWNER] == OverrideOwner.AUTOMATIC.name) OverrideOwner.AUTOMATIC else OverrideOwner.MANUAL,
-            it[RESTORE_REQUESTED] ?: false)
+            it[RESTORE_REQUESTED] ?: false, it[BOOT_COUNT])
     }
     override suspend fun write(record: RestoreRecord) {
         store.edit {
@@ -54,9 +55,11 @@ class SettingsRepository(context: Context) : PolicySettingsStore {
             it[PENDING] = record.changePending
             it[OWNER] = record.owner.name
             it[RESTORE_REQUESTED] = record.restoreRequested
+            record.bootCount?.let { value -> it[BOOT_COUNT] = value } ?: it.remove(BOOT_COUNT)
         }
     }
     private companion object {
+        val BOOT_COUNT = intPreferencesKey("overrideBootCount")
         val ORIGINAL = intPreferencesKey("originalForceUse")
         val ACTIVE = booleanPreferencesKey("overrideActive")
         val PENDING = booleanPreferencesKey("changePending")

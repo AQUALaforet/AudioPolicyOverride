@@ -23,9 +23,29 @@ data class PolicySnapshot(val current: Int, val record: RestoreRecord) {
 
 /** Owns the recovery transaction lock, including read-back and durable commit. */
 class OverrideController(private val port: AudioPolicyPort, private val store: RestoreStore,
+    private val bootCount: () -> Int? = { null },
     private val diagnostic: suspend (DiagnosticEvent) -> Unit = {}) {
     private val mutex = Mutex()
-    private suspend fun readActual() = PolicySnapshot(port.getForceUse(), store.read())
+    private fun currentBootCount(): Int? = runCatching { bootCount()?.takeIf { it >= 0 } }.getOrNull()
+    private suspend fun readActual(): PolicySnapshot {
+        val actual = PolicySnapshot(port.getForceUse(), store.read())
+        val record = actual.record
+        // Only a confirmed later boot AND an unchanged original value retire an old,
+        // fully committed override. Missing/invalid metadata and pending intent survive.
+        if (record.bootCount != null && record.bootCount >= 0 && record.overrideActive &&
+            !record.changePending && !record.restoreRequested && actual.canRestore &&
+            actual.current == record.originalForceUse &&
+            currentBootCount()?.let { it > record.bootCount } == true) {
+            val confirmed = port.getForceUse()
+            if (confirmed == record.originalForceUse) {
+                store.write(RestoreRecord())
+                event(DiagnosticEvent("REBOOT_RECORD_RETIRED", "", readBack = confirmed))
+                return PolicySnapshot(confirmed, RestoreRecord())
+            }
+            return PolicySnapshot(confirmed, record)
+        }
+        return actual
+    }
     suspend fun read() = mutex.withLock { readActual() }
     // Once a write transaction begins, cancellation must not release its lock before the
     // synchronous Binder call and recovery commit finish. Process death still leaves pending.
@@ -47,13 +67,16 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
         event(DiagnosticEvent("READ_BACK_FAILED", "", config, result, failure = e.javaClass.simpleName)); throw e
     }
 
-    suspend fun enable(owner: OverrideOwner = OverrideOwner.MANUAL, transferManual: Boolean = false, canApply: () -> Boolean = { true }): PolicySnapshot = transaction {
+    suspend fun enable(owner: OverrideOwner = OverrideOwner.MANUAL, transferManual: Boolean = false, recoverAutomatic: Boolean = false, canApply: () -> Boolean = { true }): PolicySnapshot = transaction {
         val before = readActual()
         check(canApply()) { "停止要求によりON操作を取り消しました。" }
         require(ForceUse.supported(before.current)) { "想定外の値 ${before.current} のため変更できません。" }
         check(!before.record.changePending) { "前回の変更が未確認です。先に復元してください。" }
         check(!before.record.restoreRequested) { "復元待ちです。先に復元してください。" }
-        if (before.record.hasRecovery) {
+        val recoveredAutomatic = recoverAutomatic && owner == OverrideOwner.AUTOMATIC &&
+            before.record.owner == OverrideOwner.AUTOMATIC && before.record.overrideActive &&
+            before.canRestore && before.current == before.record.originalForceUse && before.current != ForceUse.NONE
+        if (before.record.hasRecovery && !recoveredAutomatic) {
             check(before.canRestore && before.record.overrideActive && before.current == ForceUse.NONE) {
                 "保存状態と実際の値が一致しません。復元情報を保持しています。先に復元してください。"
             }
@@ -67,7 +90,8 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
         }
         val original = before.current
         require(ForceUse.supported(original)) { "復元情報が不正です。" }
-        val pending = RestoreRecord(original, before.record.overrideActive, true, owner)
+        val pending = RestoreRecord(original, before.record.overrideActive, true, owner,
+            bootCount = currentBootCount())
         store.write(pending) // Never alter the system unless the recovery record is durable.
         check(canApply()) { "停止要求によりON操作を取り消しました。復元情報を保持しています。" }
         val result = writeNative(ForceUse.NONE, "APPLY")
@@ -79,7 +103,7 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
         }
         val actual = readBack(ForceUse.NONE, result)
         check(actual == ForceUse.NONE) { "書き込みは成功しましたが、実際の値は $actual です。復元情報を保持しています。" }
-        val committed = RestoreRecord(original, overrideActive = true, owner = owner)
+        val committed = pending.copy(overrideActive = true, changePending = false)
         store.write(committed)
         PolicySnapshot(actual, committed)
     }

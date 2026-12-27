@@ -9,7 +9,8 @@ import org.junit.Test
 class AutomaticPolicyTest {
     private class Store(var record: RestoreRecord = RestoreRecord()) : RestoreStore {
         override suspend fun read() = record
-        override suspend fun write(record: RestoreRecord) { this.record = record }
+        var failWrite = false
+        override suspend fun write(record: RestoreRecord) { check(!failWrite); this.record = record }
     }
     private class Port(var current: Int = 11) : AudioPolicyPort {
         val writes = mutableListOf<Int>()
@@ -113,4 +114,55 @@ class AutomaticPolicyTest {
         assertTrue(runCatching { policy.reconcile(false) }.isFailure)
         assertTrue(port.writes.isEmpty())
     }
+    @Test fun externalRestorationReappliesAtMostThreeTimesPerMinuteWithoutDroppingBackup() = runTest {
+        var now = 0L
+        val port = Port(); val store = Store()
+        val policy = AutomaticPolicy(OverrideController(port, store)) { now }
+        policy.reconcile(true)
+        repeat(3) {
+            port.current = 11
+            assertTrue(policy.reconcile(true).enabled)
+            assertEquals(11, store.record.originalForceUse)
+        }
+        port.current = 11
+        assertTrue(runCatching { policy.reconcile(true) }.isFailure)
+        assertEquals(listOf(0, 0, 0, 0), port.writes)
+        assertEquals(11, store.record.originalForceUse)
+        now = 60_000
+        assertTrue(policy.reconcile(true).enabled)
+        assertEquals(listOf(0, 0, 0, 0, 0), port.writes)
+    }
+    @Test fun externalManualChangeIsNeverAutomaticallyReappliedOrTakenOver() = runTest {
+        val port = Port(); val store = Store()
+        val policy = AutomaticPolicy(OverrideController(port, store))
+        policy.setManual(true, false)
+        port.current = 11
+        assertTrue(runCatching { policy.reconcile(true) }.isFailure)
+        assertEquals(listOf(0), port.writes)
+        assertEquals(OverrideOwner.MANUAL, store.record.owner)
+        assertEquals(11, store.record.originalForceUse)
+    }
+    @Test fun failedReapplyAndFailedPendingSavePreserveOriginal() = runTest {
+        val port = Port(); val store = Store()
+        val policy = AutomaticPolicy(OverrideController(port, store))
+        policy.reconcile(true); port.current = 11
+        val saved = store.record
+        store.failWrite = true
+        assertTrue(runCatching { policy.reconcile(true) }.isFailure)
+        assertEquals(listOf(0), port.writes)
+        assertEquals(saved, store.record)
+        store.failWrite = false; port.result = -1
+        assertTrue(runCatching { policy.reconcile(true) }.isFailure)
+        assertEquals(saved, store.record)
+        assertEquals(listOf(0, 0), port.writes)
+    }
+    @Test fun explicitStopPreventsAutomaticReapply() = runTest {
+        val port = Port(); val store = Store()
+        val policy = AutomaticPolicy(OverrideController(port, store))
+        policy.reconcile(true); port.current = 11
+        assertTrue(runCatching { policy.reconcile(true, canApply = { false }) }.isFailure)
+        assertEquals(listOf(0), port.writes)
+        assertEquals(11, store.record.originalForceUse)
+    }
+
 }

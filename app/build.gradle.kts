@@ -9,8 +9,8 @@ android {
         applicationId = "dev.aqua.audiopolicy"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.2.3"
+        versionCode = 9
+        versionName = "1.2.4"
     }
     buildFeatures { compose = true; aidl = true; buildConfig = true }
     testOptions { unitTests.isIncludeAndroidResources = true }

@@ -3,7 +3,7 @@ package dev.aqua.audiopolicy.automation
 import dev.aqua.audiopolicy.ForceUse
 import dev.aqua.audiopolicy.data.RestoreRecord
 
-enum class RecoveryKind { INVALID_RECORD, RECONNECT_REQUIRED, RESTORE_FAILED, UNCONFIRMED }
+enum class RecoveryKind { INVALID_RECORD, RECONNECT_REQUIRED, RESTORE_FAILED, UNCONFIRMED, MONITORING_PAUSED }
 data class RecoveryIssue(val kind: RecoveryKind, val title: String, val detail: String)
 
 internal fun recoveryIssue(record: RestoreRecord?, connected: Boolean, failure: String?): RecoveryIssue? {
