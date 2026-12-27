@@ -97,4 +97,15 @@ class BootRecoveryTest {
         controller.restore()
         assertNull(store.record.bootCount)
     }
+    @Test fun originalNoneOnNewBootRemainsVerifiedManualOverride() = runTest {
+        val saved = RestoreRecord(0, true, bootCount = 10)
+        val store = Store(saved)
+        val port = Port(0)
+        val actual = OverrideController(port, store, bootCount = { 11 }).read()
+        assertTrue(actual.enabled)
+        assertEquals(OverrideOwner.MANUAL, actual.record.owner)
+        assertEquals(saved, store.record)
+        assertTrue(port.writes.isEmpty())
+    }
+
 }

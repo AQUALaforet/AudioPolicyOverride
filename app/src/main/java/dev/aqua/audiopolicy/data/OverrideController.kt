@@ -34,7 +34,7 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
         // fully committed override. Missing/invalid metadata and pending intent survive.
         if (record.bootCount != null && record.bootCount >= 0 && record.overrideActive &&
             !record.changePending && !record.restoreRequested && actual.canRestore &&
-            actual.current == record.originalForceUse &&
+            actual.current != ForceUse.NONE && actual.current == record.originalForceUse &&
             currentBootCount()?.let { it > record.bootCount } == true) {
             val confirmed = port.getForceUse()
             if (confirmed == record.originalForceUse) {
