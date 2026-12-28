@@ -28,4 +28,4 @@ Android・メーカーによって動作は異なり、シャッター音が消�
 
 ## ライセンス
 
-[GNU General Public License v3.0](LICENSE)（SPDX: `GPL-3.0-only`）。
+[GNU Affero General Public License v3.0](LICENSE)（SPDX: `AGPL-3.0-only`）。
