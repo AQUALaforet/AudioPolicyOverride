@@ -1073,4 +1073,117 @@ class AudioPolicyEngineTest {
         f.manager.close()
     }
 
+
+    private suspend fun TestScope.pauseOnCamera(f: Fixture) {
+        start(f)
+        f.remote.foregroundFailures = 4
+        advanceTimeBy(8500); runCurrent()
+        assertTrue(f.engine.state.value.automaticSuspended)
+    }
+
+    @Test fun v125TileKeepsPauseWarningUntilResume() = runTest {
+        val f = Fixture(this); pauseOnCamera(f)
+        repeat(2) {
+            val result = f.engine.toggleFromTile(); runCurrent()
+            assertTrue(result.await())
+            assertTrue(f.engine.state.value.automaticSuspended)
+            assertEquals(RecoveryKind.MONITORING_PAUSED, f.engine.state.value.recoveryIssue?.kind)
+        }
+        assertEquals(listOf(0, 11), f.remote.writes)
+        f.engine.reload(); runCurrent()
+        assertTrue(f.engine.state.value.automaticActive)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+
+    @Test fun v125ReconnectRetriesInitialReadThenRestores() = runTest {
+        val f = Fixture(this); start(f); f.disconnect(); runCurrent()
+        f.remote.top = "home"
+        f.remote.onRead = { f.remote.onRead = null; error("temporary") }
+        f.connect(); runCurrent(); advanceTimeBy(3000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertFalse(f.engine.state.value.automaticSuspended)
+        assertNull(f.engine.state.value.error)
+        f.manager.close()
+    }
+
+    @Test fun v125PersistentConnectionReadFailureWarns() = runTest {
+        val f = Fixture(this); start(f); f.disconnect(); runCurrent()
+        f.remote.onRead = { error("read") }
+        val before = f.remote.reads
+        f.connect(); runCurrent(); advanceTimeBy(9000); runCurrent()
+        assertEquals(before + 4, f.remote.reads)
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertEquals(RecoveryKind.MONITORING_PAUSED, f.engine.state.value.recoveryIssue?.kind)
+        assertEquals(11, f.store.record.originalForceUse)
+        f.manager.close()
+    }
+
+    @Test fun v125ScreenOffRestoresOnceWhilePaused() = runTest {
+        val f = Fixture(this); pauseOnCamera(f)
+        shadowOf(f.context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        advanceTimeBy(5000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertEquals(RestoreRecord(), f.store.record)
+        assertTrue(f.engine.state.value.automaticSuspended)
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        val reads = f.remote.reads
+        advanceTimeBy(10000); runCurrent()
+        assertEquals(reads, f.remote.reads)
+        f.manager.close()
+    }
+
+    @Test fun v125ManualOffSurvivesFailedForegroundRead() = runTest {
+        val f = Fixture(this); start(f); f.engine.setManual(true); runCurrent()
+        f.remote.foregroundFailures = 10
+        f.engine.setManual(false); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertEquals(RestoreRecord(), f.store.record)
+        f.manager.close()
+    }
+
+    @Test fun v125PeriodicAudioReadRecoversAndRestores() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.onRead = { f.remote.onRead = null; error("temporary") }
+        advanceTimeBy(2100); runCurrent()
+        f.remote.top = "home"; advanceTimeBy(4000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertFalse(f.engine.state.value.automaticSuspended)
+        f.manager.close()
+    }
+
+    @Test fun v125PausedScreenOffNeverReleasesManual() = runTest {
+        val f = Fixture(this); pauseOnCamera(f)
+        f.engine.setManual(true); runCurrent()
+        shadowOf(f.context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        advanceTimeBy(5000); runCurrent()
+        assertEquals(OverrideOwner.MANUAL, f.store.record.owner)
+        assertEquals(listOf(0), f.remote.writes)
+        assertNotNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+
+    @Test fun v125PausedRestoreRetriesReadButNeverRetriesWrite() = runTest {
+        val f = Fixture(this); pauseOnCamera(f)
+        f.remote.onRead = { f.remote.onRead = null; error("temporary") }
+        f.remote.setResult = -1
+        shadowOf(f.context.getSystemService(PowerManager::class.java)).setIsInteractive(false)
+        advanceTimeBy(15000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertEquals(11, f.store.record.originalForceUse)
+        assertEquals(RecoveryKind.RESTORE_FAILED, f.engine.state.value.recoveryIssue?.kind)
+        f.manager.close()
+    }
+
+    @Test fun v125ReconnectRetryDoesNotOutliveExplicitStop() = runTest {
+        val f = Fixture(this); start(f); f.disconnect(); runCurrent()
+        f.remote.onRead = { f.remote.onRead = null; error("temporary") }
+        f.connect(); runCurrent()
+        f.engine.restore(); runCurrent()
+        advanceTimeBy(10000); runCurrent()
+        assertFalse(f.engine.state.value.automation.enabled)
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
 }

@@ -4,9 +4,12 @@ import dev.aqua.audiopolicy.ForceUse
 import dev.aqua.audiopolicy.diagnostics.DiagnosticEvent
 import dev.aqua.audiopolicy.shizuku.AudioPolicyPort
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal class AudioReadException(cause: Exception) : Exception("音声状態を読み取れませんでした。", cause)
 
 data class PolicySnapshot(val current: Int, val record: RestoreRecord) {
     val enabled get() = current == ForceUse.NONE && record.overrideActive && !record.changePending && !record.restoreRequested && canRestore
@@ -27,8 +30,13 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
     private val diagnostic: suspend (DiagnosticEvent) -> Unit = {}) {
     private val mutex = Mutex()
     private fun currentBootCount(): Int? = runCatching { bootCount()?.takeIf { it >= 0 } }.getOrNull()
+    // Only pre-write observations are retryable. readBack stays on the pending path.
+    private suspend fun observeAudio(): Int = try { port.getForceUse() } catch (e: Exception) {
+        if (e is CancellationException || e is SecurityException) throw e
+        throw AudioReadException(e)
+    }
     private suspend fun readActual(): PolicySnapshot {
-        val actual = PolicySnapshot(port.getForceUse(), store.read())
+        val actual = PolicySnapshot(observeAudio(), store.read())
         val record = actual.record
         // Only a confirmed later boot AND an unchanged original value retire an old,
         // fully committed override. Missing/invalid metadata and pending intent survive.
@@ -36,7 +44,7 @@ class OverrideController(private val port: AudioPolicyPort, private val store: R
             !record.changePending && !record.restoreRequested && actual.canRestore &&
             actual.current != ForceUse.NONE && actual.current == record.originalForceUse &&
             currentBootCount()?.let { it > record.bootCount } == true) {
-            val confirmed = port.getForceUse()
+            val confirmed = observeAudio()
             if (confirmed == record.originalForceUse) {
                 store.write(RestoreRecord())
                 event(DiagnosticEvent("REBOOT_RECORD_RETIRED", "", readBack = confirmed))
