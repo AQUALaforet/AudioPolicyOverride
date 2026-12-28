@@ -166,21 +166,26 @@ class AudioPolicyEngine internal constructor(private val app: Context,
         loadApps()
     }
 
-    private fun validateConnection(session: Long) {
+    private fun validateConnection(session: Long, reload: Boolean = false) {
+        val epoch = commandEpoch
         validationJob = scope.launch {
             for (attempt in 0..retryDelays.size) {
                 if (attempt > 0) delay(retryDelays[attempt - 1]) // Never sleep under the command lock.
                 mutex.withLock {
                     if (!manager.state.value.connected || manager.state.value.session != session ||
-                        validatedSession == session || restoreJob?.isActive == true) return@launch
-                    operationSource = "RECOVERY"
+                        (!reload && validatedSession == session) || restoreJob?.isActive == true ||
+                        commandEpoch != epoch) return@launch
+                    operationSource = if (reload) "UI" else "RECOVERY"
+                    if (reload) mutableState.update { it.copy(busy = true) }
                     try {
                         val snapshot = controller.read()
-                        if (!manager.state.value.connected || manager.state.value.session != session) return@launch
-                        gate.reset()
+                        if (!manager.state.value.connected || manager.state.value.session != session ||
+                            commandEpoch != epoch) return@launch
+                        val resetGate = validatedSession != session || state.value.automaticSuspended
+                        if (resetGate) gate.reset()
                         resumeMonitoring()
                         publish(snapshot)
-                        seedGateFromRecovery()
+                        if (resetGate) seedGateFromRecovery()
                         resumeExplicitRestore()
                         if (state.value.settingsReady && !state.value.automation.enabled) publish(releaseAutomatic())
                         validatedSession = session
@@ -188,8 +193,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                         return@launch
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        if (e is AudioReadException && attempt < retryDelays.size && !automaticStopped) {
-                            mutableState.update { it.copy(snapshot = null, error = "接続後の音声状態を再確認します。") }
+                        val restorePending = restorePendingInProcess || state.value.recoveryRecord?.restoreRequested == true
+                        if (e is AudioReadException && attempt < retryDelays.size && (!automaticStopped || restorePending)) {
+                            recordDiagnostic(DiagnosticEvent("AUDIO_READ_FAILED", operationSource, failure = e.cause?.javaClass?.simpleName))
+                            mutableState.update { it.copy(snapshot = null, error = "音声状態を再確認します。") }
                         } else {
                             report(e, true)
                             try { syncRecovery() } catch (failure: Exception) {
@@ -197,6 +204,8 @@ class AudioPolicyEngine internal constructor(private val app: Context,
                             }
                             return@launch
                         }
+                    } finally {
+                        if (reload) mutableState.update { it.copy(busy = false) }
                     }
                 }
             }
@@ -216,20 +225,10 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     fun requestPermission() = manager.requestPermission()
     fun reload() {
         manager.refresh()
-        operate(suspendAutomatic = true) {
-            gate.reset()
-            if (manager.state.value.connected) {
-                val session = manager.state.value.session
-                val actual = controller.read()
-                if (!manager.state.value.connected || session != manager.state.value.session) return@operate
-                resumeMonitoring()
-                publish(actual)
-                seedGateFromRecovery()
-                resumeExplicitRestore()
-                validatedSession = session
-                if (state.value.settingsReady && !state.value.automation.enabled) publish(releaseAutomatic())
-                monitorWake.trySend(Unit)
-            }
+        val connection = manager.state.value
+        // A foreground event during reconnect shares the in-flight validation and its retry budget.
+        if (connection.connected && validationJob?.isActive != true) {
+            validateConnection(connection.session, reload = true)
         }
     }
     fun loadApps() {
@@ -725,7 +724,7 @@ class AudioPolicyEngine internal constructor(private val app: Context,
     private fun report(e: Exception, suspendAutomatic: Boolean) {
         val source = operationSource
         recordDiagnostic(DiagnosticEvent("FAILED", source, failure = e.javaClass.simpleName))
-        if (suspendAutomatic) pauseMonitoring(e.message ?: "状態を確認できません。", e is AudioReadException)
+        if (suspendAutomatic && !automaticStopped && (!state.value.settingsReady || state.value.automation.enabled)) pauseMonitoring(e.message ?: "状態を確認できません。", e is AudioReadException)
         else mutableState.update { it.copy(snapshot = null, error = e.message ?: e.javaClass.simpleName) }
     }
     companion object { private const val TAG = "AudioPolicyEngine" }

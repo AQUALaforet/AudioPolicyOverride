@@ -1186,4 +1186,74 @@ class AudioPolicyEngineTest {
         assertNull(f.engine.state.value.recoveryIssue)
         f.manager.close()
     }
+
+    @Test fun v126ForegroundReloadRecoversWithoutManualIntervention() = runTest {
+        val f = Fixture(this)
+        f.remote.top = "home"; start(f)
+        f.remote.onRead = { f.remote.onRead = null; error("transient") }
+        f.engine.foreground(true); runCurrent()
+        assertFalse(f.engine.state.value.automaticSuspended)
+        f.remote.top = "camera.a"
+        advanceTimeBy(1500); runCurrent()
+        assertEquals(listOf(0), f.remote.writes)
+        assertNull(f.engine.state.value.recoveryIssue)
+        assertNull(f.engine.state.value.error)
+        f.manager.close()
+    }
+
+    @Test fun v126DisconnectedRestoreRetriesFirstReadWithoutReapplying() = runTest {
+        val f = Fixture(this); start(f); f.disconnect(); runCurrent()
+        f.engine.restore(); runCurrent()
+        assertTrue(f.store.record.restoreRequested)
+        f.remote.onRead = { f.remote.onRead = null; error("transient") }
+        f.connect(); runCurrent()
+        advanceTimeBy(10000); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertEquals(RestoreRecord(), f.store.record)
+        assertFalse(f.engine.state.value.automation.enabled)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+
+    @Test fun v126OffTeardownReadFailureDoesNotWarnAboutPausedMonitor() = runTest {
+        val f = Fixture(this); start(f)
+        f.engine.setAutomation(false); runCurrent()
+        f.remote.onRead = { f.remote.onRead = null; error("teardown") }
+        f.engine.detachMonitor(); runCurrent()
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertFalse(f.engine.state.value.automaticSuspended)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
+
+    @Test fun v126RepeatedReloadSharesRetryBudgetAndReleasesLock() = runTest {
+        val f = Fixture(this); runCurrent()
+        val before = f.remote.reads
+        f.remote.onRead = { error("temporary") }
+        f.engine.reload(); runCurrent()
+        repeat(3) { f.engine.foreground(true); runCurrent() }
+        assertFalse(f.engine.state.value.busy)
+        for ((index, wait) in listOf(1000L, 2000L, 5000L).withIndex()) {
+            advanceTimeBy(wait - 1); runCurrent()
+            assertEquals(before + index + 1, f.remote.reads)
+            advanceTimeBy(1); runCurrent()
+        }
+        assertEquals(before + 4, f.remote.reads)
+        assertEquals(RecoveryKind.MONITORING_PAUSED, f.engine.state.value.recoveryIssue?.kind)
+        f.manager.close()
+    }
+
+    @Test fun v126StopDuringReloadBackoffPreventsStaleRetry() = runTest {
+        val f = Fixture(this); start(f)
+        f.remote.onRead = { f.remote.onRead = null; error("temporary") }
+        f.engine.reload(); runCurrent()
+        f.engine.restore(); runCurrent()
+        f.engine.detachMonitor(); runCurrent()
+        val reads = f.remote.reads
+        advanceTimeBy(9000); runCurrent()
+        assertEquals(reads, f.remote.reads)
+        assertEquals(listOf(0, 11), f.remote.writes)
+        assertNull(f.engine.state.value.recoveryIssue)
+        f.manager.close()
+    }
 }
